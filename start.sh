@@ -128,11 +128,12 @@ start_claude_proxy() {
     export LOG_LEVEL="WARNING"
     export MAX_TOKENS_LIMIT="128000"
 
-    # Upstream calls go through the local gluetun/Proton VPN proxy (loopback only).
-    # Set explicitly so an inherited proxy from the calling shell can't override it.
-    export HTTPS_PROXY="http://127.0.0.1:8888"
-    export HTTP_PROXY="http://127.0.0.1:8888"
-    export NO_PROXY="localhost,127.0.0.1,::1"
+    # The gluetun/Proton HTTP proxy on 127.0.0.1:8888 was retired 2026-10-24.
+    # Do NOT export HTTP(S)_PROXY here: a stale proxy makes every upstream TLS
+    # call fail — or, worse, hit whatever else binds that port (e.g. a search
+    # engine answering 404 to CONNECT). Let httpx/requests go direct through the
+    # active tunnel. NO_PROXY comes from .env (NO_PROXY=*), so any inherited
+    # proxy is neutralised rather than used.
 
     local py="python3"
     [ -x "$SCRIPT_DIR/claude-code-proxy/.venv/bin/python" ] && py="$SCRIPT_DIR/claude-code-proxy/.venv/bin/python"
