@@ -10,6 +10,11 @@ class Constants:
     CONTENT_TOOL_USE = "tool_use"
     CONTENT_TOOL_RESULT = "tool_result"
     CONTENT_THINKING = "thinking"
+
+    # Deferred-tool discovery (Claude Code ToolSearch). No upstream analogue:
+    # the proxy declares the full tool list, so converters drop these.
+    CONTENT_TOOL_REFERENCE = "tool_reference"
+    CONTENT_TOOL_ADDITION = "tool_addition"
     
     TOOL_FUNCTION = "function"
     

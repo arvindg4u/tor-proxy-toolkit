@@ -304,6 +304,12 @@ def _tool_result_text_and_images(raw) -> tuple[str, List[Dict[str, Any]]]:
                 texts.append(str(item))
             continue
         itype = item.get("type")
+        if itype in (
+            Constants.CONTENT_TOOL_REFERENCE,
+            Constants.CONTENT_TOOL_ADDITION,
+        ):
+            # Deferred-tool discovery marker, not payload for the model.
+            continue
         if itype == Constants.CONTENT_IMAGE:
             part = _image_block_to_input_part(item)
             if part is not None:

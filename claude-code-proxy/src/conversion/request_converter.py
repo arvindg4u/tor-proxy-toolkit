@@ -261,6 +261,11 @@ def convert_claude_user_message(msg: ClaudeMessage) -> Dict[str, Any]:
 
     if len(openai_content) == 1 and openai_content[0]["type"] == "text":
         return {"role": Constants.ROLE_USER, "content": openai_content[0]["text"]}
+    elif not openai_content:
+        # Nothing convertible (e.g. a message carrying only deferred-tool
+        # tool_reference/tool_addition blocks). Emit an empty user turn
+        # rather than an empty content list, which some upstreams reject.
+        return {"role": Constants.ROLE_USER, "content": ""}
     else:
         return {"role": Constants.ROLE_USER, "content": openai_content}
 
@@ -359,6 +364,12 @@ def parse_tool_result_content(content):
     if isinstance(content, list):
         result_parts = []
         for item in content:
+            if isinstance(item, dict) and item.get("type") in (
+                Constants.CONTENT_TOOL_REFERENCE,
+                Constants.CONTENT_TOOL_ADDITION,
+            ):
+                # Deferred-tool discovery marker, not payload for the model.
+                continue
             if isinstance(item, dict) and item.get("type") == Constants.CONTENT_TEXT:
                 result_parts.append(item.get("text", ""))
             elif isinstance(item, str):
@@ -374,6 +385,11 @@ def parse_tool_result_content(content):
         return "\n".join(result_parts).strip()
 
     if isinstance(content, dict):
+        if content.get("type") in (
+            Constants.CONTENT_TOOL_REFERENCE,
+            Constants.CONTENT_TOOL_ADDITION,
+        ):
+            return ""
         if content.get("type") == Constants.CONTENT_TEXT:
             return content.get("text", "")
         try:
