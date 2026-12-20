@@ -10,7 +10,12 @@ from fastapi import HTTPException, Request
 
 from src.core.config import config
 from src.core.constants import Constants
-from src.conversion.tool_names import from_upstream_name
+from src.conversion.tool_names import (
+    from_upstream_name,
+    tool_needs_arg_translation,
+    translate_tool_arguments,
+    translate_tool_arguments_json,
+)
 from src.core.stats import request_usage_key, stats
 from src.core.cache_ttl import effective_ttl as _effective_ttl
 from src.core.config import config as _config
@@ -59,13 +64,16 @@ def convert_responses_to_claude_response(
                     )
         elif itype == "function_call":
             has_function_call = True
+            upstream_name = item.get("name", "")
             content_blocks.append(
                 {
                     "type": Constants.CONTENT_TOOL_USE,
                     "id": item.get("call_id") or item.get("id") or f"toolu_{uuid.uuid4().hex[:24]}",
                     # Upstream echoes our alias: restore the Claude-side name.
-                    "name": from_upstream_name(item.get("name", "")),
-                    "input": _parse_arguments(item.get("arguments")),
+                    "name": from_upstream_name(upstream_name),
+                    "input": translate_tool_arguments(
+                        upstream_name, _parse_arguments(item.get("arguments"))
+                    ),
                 }
             )
         # "reasoning" items carry opaque encrypted_content: not translatable
@@ -394,6 +402,8 @@ async def convert_responses_streaming_to_claude_with_cancellation(
                         "id": item.get("call_id") or item.get("id") or item_id,
                         # Upstream echoes our alias: restore the Claude-side name.
                         "name": from_upstream_name(item.get("name", "")),
+                        "upstream_name": item.get("name", ""),
+                        "translate": tool_needs_arg_translation(item.get("name", "")),
                         "args_buffer": "",
                         "sent_len": 0,
                         "started": True,
@@ -429,7 +439,7 @@ async def convert_responses_streaming_to_claude_with_cancellation(
                     # Phase 3: forward any arguments snapshot incrementally
                     # instead of waiting for the done event.
                     initial_args = function_calls[item_id]["args_buffer"]
-                    if initial_args:
+                    if initial_args and not function_calls[item_id].get("translate"):
                         yield _sse(
                             Constants.EVENT_CONTENT_BLOCK_DELTA,
                             {
@@ -456,7 +466,7 @@ async def convert_responses_streaming_to_claude_with_cancellation(
                 # Phase 3: stream each fragment as it arrives
                 # (Anthropic concatenates partial_json deltas).
                 entry["args_buffer"] += fragment
-                if entry["started"]:
+                if entry["started"] and not entry.get("translate"):
                     yield _sse(
                         Constants.EVENT_CONTENT_BLOCK_DELTA,
                         {
@@ -508,6 +518,8 @@ async def convert_responses_streaming_to_claude_with_cancellation(
                     ):
                         entry["args_buffer"] = item["arguments"]
                     if item.get("name"):
+                        entry["upstream_name"] = item["name"]
+                        entry["translate"] = tool_needs_arg_translation(item["name"])
                         entry["name"] = from_upstream_name(item["name"])
                 else:
                     item_id = payload.get("item_id", "")
@@ -520,8 +532,18 @@ async def convert_responses_streaming_to_claude_with_cancellation(
                         entry["args_buffer"] = payload["arguments"]
                 if not entry["done_sent"]:
                     # Phase 3 backstop: only the unsent tail (fragments
-                    # already streamed incrementally above).
-                    tail = entry["args_buffer"][entry.get("sent_len", 0):]
+                    # already streamed incrementally above). Translated
+                    # tools buffer the full JSON and emit it transformed.
+                    if entry.get("translate"):
+                        raw_args = entry.get("args_buffer", "")
+                        tail = translate_tool_arguments_json(
+                            entry.get("upstream_name") or entry.get("name") or "",
+                            raw_args,
+                        ) if raw_args else ""
+                        entry["sent_len"] = len(raw_args)
+                    else:
+                        tail = entry["args_buffer"][entry.get("sent_len", 0):]
+                        entry["sent_len"] = len(entry["args_buffer"])
                     if tail:
                         yield _sse(
                             Constants.EVENT_CONTENT_BLOCK_DELTA,
@@ -534,7 +556,6 @@ async def convert_responses_streaming_to_claude_with_cancellation(
                                 },
                             },
                         )
-                        entry["sent_len"] = len(entry["args_buffer"])
                     entry["done_sent"] = True
             elif event_type == "response.completed":
                 response = payload.get("response", {}) or {}
@@ -639,7 +660,14 @@ async def convert_responses_streaming_to_claude_with_cancellation(
     # (only the unsent tail — fragments already streamed above).
     for entry in function_calls.values():
         if entry.get("started") and not entry.get("done_sent"):
-            tail = entry.get("args_buffer", "")[entry.get("sent_len", 0):]
+            if entry.get("translate"):
+                raw_args = entry.get("args_buffer", "")
+                tail = translate_tool_arguments_json(
+                    entry.get("upstream_name") or entry.get("name") or "",
+                    raw_args,
+                ) if raw_args else ""
+            else:
+                tail = entry.get("args_buffer", "")[entry.get("sent_len", 0):]
             if tail:
                 yield _sse(
                     Constants.EVENT_CONTENT_BLOCK_DELTA,

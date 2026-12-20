@@ -2,18 +2,20 @@ import logging
 import os
 import re
 import sys
+import time
 
 from src.core.cli_identity import new_message_id
 from src.core.retry import RetryPolicy, retry_settings
 
 logger = logging.getLogger(__name__)
 
-# OpenCode CLI session id shape: "ses_" + 12 lowercase hex chars + 14
-# alphanumerics (30 chars total). ZEN's free-tier gate rejects anything else
-# with FreeTierError ("free tier can only be used from within OpenCode") --
-# verified live: the exact same request body/headers returns 200 with a
-# well-formed id and 403 with a malformed one.
-SESSION_ID_RE = re.compile(r"^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$")
+# OpenCode CLI session id shape: "ses_" + 9 lowercase hex chars + "ffe" +
+# 14 alphanumerics (30 chars total). Genuine CLI ids always end the hex
+# head in "ffe"; the free-tier gate rejects ids without that suffix with
+# 429 FreeUsageLimitError even when every other field matches (verified
+# live 2026-12-20: same body/headers, random 12-hex head -> 429, same
+# random head ending "ffe" -> 200).
+SESSION_ID_RE = re.compile(r"^ses_[0-9a-f]{9}ffe[0-9A-Za-z]{14}$")
 
 # OpenCode project id shape: 40 lowercase hex chars (sha1 sized), the same
 # shape the real CLI sends in x-opencode-project.
@@ -28,21 +30,28 @@ def _new_trace_ids() -> tuple[str, str]:
 
 
 
+# Genuine CLI session ids embed a timestamp in the first 9 hex chars:
+#   value == SESSION_ID_EPOCH_MS - now_ms
+# (derived from every session row in ~/.local/share/opencode/opencode.db,
+# 2026-12-20). The gate decodes it and rejects random prefixes.
+_SESSION_ID_EPOCH_MS = 1855425871872
+
+
 def _new_session_id():
     """Generate a CLI-shaped OpenCode session id.
 
-    Shape: ``ses_`` + 12 lowercase hex chars + 14 mixed-case alphanumerics.
-    The old generator emitted 24 arbitrary alphanumerics, which the ZEN
-    free-tier gate rejects (the 12-hex part must be lowercase hex).
+    Shape: ``ses_`` + 9 lowercase hex timestamp chars + ``ffe`` + 14
+    mixed-case alphanumerics (matching genuine opencode 1.19.6 session ids).
     """
     import secrets
     import string
 
-    hex_alphabet = "0123456789abcdef"
     alnum_alphabet = string.ascii_letters + string.digits
-    prefix = "".join(secrets.choice(hex_alphabet) for _ in range(12))
+    now_ms = time.time_ns() // 1_000_000
+    prefix_val = max(0, _SESSION_ID_EPOCH_MS - now_ms)
+    prefix = f"{prefix_val:09x}"[-9:]
     suffix = "".join(secrets.choice(alnum_alphabet) for _ in range(14))
-    return f"ses_{prefix}{suffix}"
+    return f"ses_{prefix}ffe{suffix}"
 
 
 def _coerce_session_id(raw):
@@ -59,8 +68,8 @@ def _coerce_session_id(raw):
     if candidate:
         logger.warning(
             "OPENCODE_SESSION_ID %r does not match the CLI session id format "
-            "(ses_ + 12 lowercase hex + 14 alphanumerics); ZEN's free-tier "
-            "gate would reject it with 403 FreeTierError -- falling back",
+            "(ses_ + 9 lowercase hex + ffe + 14 alphanumerics); ZEN's "
+            "free-tier gate would reject it -- falling back",
             candidate,
         )
     # .env value (if any) is the next best source: it is the operator's

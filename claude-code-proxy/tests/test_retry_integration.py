@@ -90,7 +90,13 @@ def _api_error(message, status=None):
     """An APIError-alike carrying a status code, like the SDK raises."""
     from openai._exceptions import APIError
 
-    err = APIError(message=message, request=None, body=None)
+    try:
+        import httpx
+
+        request = httpx.Request("POST", "https://example.invalid/v1")
+    except Exception:
+        request = None
+    err = APIError(message=message, request=request, body=None)
     if status is not None:
         err.status_code = status
     return err

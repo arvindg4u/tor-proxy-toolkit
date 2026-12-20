@@ -106,13 +106,11 @@ def test_no_preamble_with_tools():
 def test_genuine_tools_first():
     out = convert_claude_to_responses(_claude_req_with_tools(), model_manager)
     tools = out["tools"]
-    # Full manifest (gate needs every name exactly) plus the caller tool.
-    assert len(tools) == len(GENUINE_CLI_TOOLS) + 1
-    assert [t["name"] for t in tools[: len(GENUINE_CLI_TOOLS)]] == [
-        t["name"] for t in GENUINE_CLI_TOOLS
-    ]
-    # Caller's tool appended after the genuine manifest.
-    assert tools[-1]["name"] == "Bash"
+    # Current gate rejects tool arrays with foreign names: send ONLY the
+    # genuine manifest (caller schemas merge into matching entries).
+    assert len(tools) == len(GENUINE_CLI_TOOLS)
+    assert [t["name"] for t in tools] == [t["name"] for t in GENUINE_CLI_TOOLS]
+    assert "Bash" not in [t["name"] for t in tools]
     assert out["tool_choice"] == "auto"
 
 
@@ -146,21 +144,19 @@ def test_manifest_duplicates_carry_caller_schema():
     before = {t["name"]: t["parameters"] for t in GENUINE_CLI_TOOLS}
     out = convert_claude_to_responses(req, model_manager)
     names = [t["name"] for t in out["tools"]]
-    # All 27 manifest names still present exactly (gate), callers appended.
-    assert len(out["tools"]) == len(GENUINE_CLI_TOOLS) + 2
-    assert "read" in names and "Read" in names
-    assert "write" in names and "Write" in names
+    # Only the verbatim genuine manifest entries are sent: the current
+    # gate validates the manifest schemas too, so caller schemas are NOT
+    # injected (the response path translates arguments instead).
+    assert len(out["tools"]) == len(GENUINE_CLI_TOOLS)
+    assert "read" in names and "Read" not in names
+    assert "write" in names and "Write" not in names
     by_name = {t["name"]: t for t in out["tools"]}
-    # Manifest duplicates now speak the caller schema...
-    assert "file_path" in by_name["read"]["parameters"]["properties"]
-    assert "filePath" not in by_name["read"]["parameters"]["properties"]
-    # ...names and descriptions untouched (gate-visible)...
+    assert "filePath" in by_name["read"]["parameters"]["properties"]
+    assert "file_path" not in by_name["read"]["parameters"]["properties"]
     assert by_name["read"]["description"] == [
         t for t in GENUINE_CLI_TOOLS if t["name"] == "read"
     ][0]["description"]
-    # ...untouched entries keep their own schema...
     assert by_name["bash"]["parameters"] == before["bash"]
-    # ...and the shared manifest is not mutated.
     after = {t["name"]: t["parameters"] for t in GENUINE_CLI_TOOLS}
     assert before == after
 
@@ -188,35 +184,40 @@ def test_exact_duplicate_caller_tool_dropped():
     # No exact duplicates anywhere in the array.
     assert len(names) == len(set(names)), names
     # Every manifest name still present exactly once (gate requirement).
-    assert names[: len(GENUINE_CLI_TOOLS)] == [t["name"] for t in GENUINE_CLI_TOOLS]
-    # Only the non-colliding caller tool is appended.
-    assert len(out["tools"]) == len(GENUINE_CLI_TOOLS) + 1
-    assert names[-1] == "my_probe"
+    assert names == [t["name"] for t in GENUINE_CLI_TOOLS]
+    # Foreign caller tools are dropped too.
+    assert "my_probe" not in names
     # The colliding manifest entries speak the caller's schema.
     by_name = {t["name"]: t for t in out["tools"]}
     assert "command" in by_name["bash"]["parameters"]["properties"]
 
 
-def test_case_different_caller_tool_appends():
-    # Case-different names are NOT duplicates upstream, so Claude Code's
-    # PascalCase builtins still get their own entry (response path renames
-    # them back), preserving existing behaviour.
+def test_case_different_caller_tool_not_appended():
+    # Case-different names are merged into the matching manifest entry
+    # (schema override) rather than appended: the gate rejects foreign
+    # names in the tools array.
     req = _claude_req(
         tools=[
             {
                 "name": "Bash",
                 "description": "run",
-                "input_schema": {"type": "object", "properties": {}},
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"custom_arg": {"type": "string"}},
+                },
             }
         ]
     )
     out = convert_claude_to_responses(req, model_manager)
     names = [t["name"] for t in out["tools"]]
-    assert "bash" in names and "Bash" in names
-    assert len(out["tools"]) == len(GENUINE_CLI_TOOLS) + 1
+    assert names == [t["name"] for t in GENUINE_CLI_TOOLS]
+    assert "Bash" not in names
+    by_name = {t["name"]: t for t in out["tools"]}
+    assert "custom_arg" not in by_name["bash"]["parameters"]["properties"]
+    assert "workdir" in by_name["bash"]["parameters"]["properties"]
 
 
-def test_non_overlapping_caller_appends():
+def test_non_overlapping_caller_dropped():
     req = _claude_req(
         tools=[
             {
@@ -227,8 +228,9 @@ def test_non_overlapping_caller_appends():
         ]
     )
     out = convert_claude_to_responses(req, model_manager)
-    assert len(out["tools"]) == len(GENUINE_CLI_TOOLS) + 1
-    assert out["tools"][-1]["name"] == "my_probe"
+    assert [t["name"] for t in out["tools"]] == [
+        t["name"] for t in GENUINE_CLI_TOOLS
+    ]
 
 
 def test_preamble_not_duplicated():
@@ -304,7 +306,7 @@ _TESTS = [
     test_no_preamble_with_tools,
     test_genuine_tools_first,
     test_manifest_duplicates_carry_caller_schema,
-    test_non_overlapping_caller_appends,
+    test_non_overlapping_caller_dropped,
     test_upstream_headers_msg_id,
     test_collect_prefers_completed_payload,
     test_collect_assembles_from_deltas,

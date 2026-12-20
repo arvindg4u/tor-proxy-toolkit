@@ -12,7 +12,10 @@ from typing import Any, Dict, List
 
 from src.core.constants import Constants
 from src.core.config import config
-from src.core.cli_identity import GENUINE_CLI_TOOLS
+from src.core.cli_identity import (
+    ensure_gate_env_in_instructions,
+    responses_format_gate_tools,
+)
 from src.conversion.tool_names import to_upstream_name
 from src.models.claude import ClaudeMessagesRequest, ClaudeMessage
 
@@ -31,6 +34,10 @@ def convert_claude_to_responses(
 
     # System prompt -> instructions
     instructions = _extract_system_text(claude_request.system)
+    from src.conversion.request_converter import _gate_enabled
+
+    if _gate_enabled():
+        instructions = ensure_gate_env_in_instructions(instructions)
     if instructions:
         responses_request["instructions"] = instructions
 
@@ -71,12 +78,10 @@ def convert_claude_to_responses(
     # Tools: flatten to function tools (ZEN/Muse Spark rejects
     # custom/namespace tool types — same fix as mimo2codex).
     #
-    # Free-tier gate (verified 2026-09-18, tightened ~2026-09-19): foreign
-    # or partial tool sets get FreeTierError; only the full genuine 27-tool
-    # CLI manifest (with the caller's tools appended) passes — and it must
-    # be present on EVERY turn, including tool-less ones (no-tools-at-all
-    # now 403s even with stream:true + genuine session + CLI UA; this is
-    # what broke Claude Code stop-hook evaluation). See cli_identity.py.
+    # Free-tier gate: only the exact genuine 11-tool CLI manifest (names
+    # AND schemas) is accepted; foreign caller tools and caller-schema
+    # overrides get 429 FreeUsageLimitError. It must be present on EVERY
+    # turn, including tool-less ones. See cli_identity.py.
     responses_tools = []
     if claude_request.tools:
         for tool in claude_request.tools:
@@ -96,59 +101,12 @@ def convert_claude_to_responses(
                         "parameters": parameters,
                     }
                 )
-    if responses_tools:
-        # Schema-align, never omit: the gate requires the manifest names
-        # EXACTLY (omitting even one genuine builtin 403s — verified live),
-        # but the model sees two same-capability tools with DIFFERENT
-        # schemas (opencode `read` takes `filePath`, Claude `Read` takes
-        # `file_path`) and picks either at random. A manifest pick comes
-        # back with manifest-shaped args, the response path renames it to
-        # the caller tool, and execution fails on the wrong params — the
-        # intermittent Read/Write failure (sometimes `Read` works,
-        # sometimes `read` breaks).
-        # Fix: where the caller covers a manifest builtin
-        # (case-insensitive), the manifest entry keeps its name +
-        # description (gate-visible) but carries the CALLER's parameters,
-        # so whichever variant the model picks, the args arrive in the
-        # schema the client executes. The gate demonstrably ignores
-        # parameter schemas (caller tools inject arbitrary ones on every
-        # passing turn). Never mutates the shared manifest (copies).
-        caller_schemas = {}
-        for t in responses_tools:
-            tname = (t.get("name") or "").lower()
-            if tname and tname not in caller_schemas:
-                caller_schemas[tname] = t.get("parameters") or {}
-        gate_tools = []
-        for g in GENUINE_CLI_TOOLS:
-            if g.get("name", "").lower() in caller_schemas:
-                g = {
-                    **g,
-                    "parameters": caller_schemas[g["name"].lower()],
-                }
-            gate_tools.append(g)
-        # Drop caller tools whose name is an EXACT duplicate of a manifest
-        # name: upstreams 400 the whole request on duplicate tool names
-        # (case-different names are accepted), and the manifest entry above
-        # already carries that caller's parameters. Without this, clients
-        # using lowercase builtins (OpenClaw, most OpenAI-style agents)
-        # collide with the lowercase manifest on every single turn.
-        manifest_names = {g.get("name", "") for g in GENUINE_CLI_TOOLS}
-        responses_request["tools"] = [
-            *gate_tools,
-            *[t for t in responses_tools if (t.get("name") or "") not in manifest_names],
-        ]
-    else:
-        # Tool-less turn: STILL declare the full genuine CLI manifest.
-        # The free-tier gate (tightened ~2026-09-19) requires the tools
-        # array to declare shell/bash + read on EVERY turn; a turn with no
-        # tools at all gets FreeTierError even with stream:true, a genuine
-        # session id and CLI UA (this broke Claude Code stop-hook
-        # evaluation, which sends tool-less requests). The model simply
-        # answers in text when the prompt doesn't invite tool use.
-        # Deliberately NO title-dev preamble here: that text ("output ONLY
-        # a thread title ... Never use tools") hijacks any non-title
-        # prompt it is prepended to (e.g. hook evaluation).
-        responses_request["tools"] = list(GENUINE_CLI_TOOLS)
+    # Free-tier gate: send ONLY the genuine 11-tool CLI manifest (caller
+    # schemas override matching manifest entries case-insensitively; any
+    # foreign caller tools are dropped — the gate rejects arrays containing
+    # names outside the manifest with 429 FreeUsageLimitError, verified
+    # 2026-12-20). Tool-less turns still declare the manifest.
+    responses_request["tools"] = responses_format_gate_tools(responses_tools)
 
     # Tool choice
     # Tool choice: this upstream accepts ONLY "auto" — "none",

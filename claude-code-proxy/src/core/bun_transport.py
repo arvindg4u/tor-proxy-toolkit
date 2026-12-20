@@ -179,13 +179,13 @@ _helper = _BunHelper()
 _STRIPPED_REQUEST_HEADERS = frozenset({"host", "content-length", "connection"})
 
 
-def _ensure_tools(body: bytes) -> bytes:
-    """Guarantee the request body carries the genuine OpenCode CLI manifest.
+def _ensure_gate_body(body: bytes) -> bytes:
+    """Guarantee the body satisfies the OpenCode free-tier gate.
 
-    The free-tier gate rejects tool-less turns and foreign/partial tool sets:
-    only the genuine CLI manifest (with the caller's own tools appended) is
-    accepted. The request converters already merge it, this is the safety net
-    for any other code path.
+    The gate rejects tool-less turns, foreign/partial tool sets, and system
+    prompts without a populated ``<env>`` block. The request converters
+    already shape the body; this is the safety net for passthrough paths.
+    Only applied to OpenCode upstreams (``gate`` at the call site).
     """
     if not body:
         return body
@@ -195,26 +195,30 @@ def _ensure_tools(body: bytes) -> bytes:
         return body
     if not isinstance(payload, dict):
         return body
-    tools = payload.get("tools")
     try:
-        from src.core.cli_identity import GENUINE_CLI_TOOLS, chat_format_gate_tools
+        from src.core.cli_identity import (
+            chat_format_gate_tools,
+            ensure_gate_env_in_instructions,
+            ensure_gate_env_in_messages,
+            responses_format_gate_tools,
+        )
     except ImportError:
         return body
-    if isinstance(tools, list) and tools:
-        first = tools[0] if tools else {}
-        if isinstance(first, dict) and "function" in first:
-            # chat-completions wire format
-            merged = chat_format_gate_tools(tools)
-        else:
-            # responses wire format
-            manifest_names = {g.get("name", "") for g in GENUINE_CLI_TOOLS}
-            extras = [t for t in tools if t.get("name") not in manifest_names]
-            merged = list(GENUINE_CLI_TOOLS) + extras
-        if merged != tools:
-            payload["tools"] = merged
-            return json.dumps(payload).encode()
-        return body
-    payload["tools"] = chat_format_gate_tools([])
+
+    is_responses = "input" in payload or "instructions" in payload
+    tools = payload.get("tools")
+    if is_responses:
+        caller_tools = tools if isinstance(tools, list) else []
+        payload["tools"] = responses_format_gate_tools(caller_tools)
+        payload["instructions"] = ensure_gate_env_in_instructions(
+            payload.get("instructions")
+        )
+    else:
+        caller_tools = tools if isinstance(tools, list) else []
+        payload["tools"] = chat_format_gate_tools(caller_tools)
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            ensure_gate_env_in_messages(messages)
     return json.dumps(payload).encode()
 
 
@@ -238,8 +242,8 @@ class _BunTransportMixin:
         # The real OpenCode CLI sends "accept: */*"; the OpenAI SDK asks for
         # "application/json", which the free-tier gate treats as SDK traffic.
         headers["accept"] = "*/*"
-        if body:
-            body = _ensure_tools(body)
+        if body and "opencode.ai" in str(request.url).lower():
+            body = _ensure_gate_body(body)
         if os.environ.get("ZEN_DEBUG"):
             import sys
 

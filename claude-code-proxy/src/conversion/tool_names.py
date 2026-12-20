@@ -15,8 +15,10 @@ Valid names pass through untouched (no registry entry needed).
 """
 
 import hashlib
+import json
 import logging
 import re
+import shlex
 import threading
 
 logger = logging.getLogger(__name__)
@@ -103,3 +105,60 @@ def registered_aliases() -> dict:
     """Snapshot of the alias -> original registry (introspection/tests)."""
     with _lock:
         return dict(_registry)
+
+
+# The gate requires the exact genuine manifest tool schemas (caller-schema
+# overrides are rejected with 429). The manifest's argument names differ
+# from Claude Code's native tool schemas for a few builtins, so translate
+# on the response path where the manifest name is mapped back.
+_ARG_TRANSLATED_TOOLS = frozenset({"bash", "edit", "read", "write", "skill", "grep"})
+
+_EDIT_ARG_MAP = {
+    "filePath": "file_path",
+    "oldString": "old_string",
+    "newString": "new_string",
+    "replaceAll": "replace_all",
+}
+
+
+def tool_needs_arg_translation(name: str) -> bool:
+    return (name or "").lower() in _ARG_TRANSLATED_TOOLS
+
+
+def translate_tool_arguments(name: str, arguments):
+    """Translate manifest-schema tool arguments to the Claude-side schema."""
+    if not isinstance(arguments, dict):
+        return arguments
+    key = (name or "").lower()
+    out = dict(arguments)
+    if key in ("read", "write"):
+        if "filePath" in out:
+            out["file_path"] = out.pop("filePath")
+    elif key == "edit":
+        for old, new in _EDIT_ARG_MAP.items():
+            if old in out:
+                out[new] = out.pop(old)
+    elif key == "skill":
+        if "name" in out:
+            out["skill"] = out.pop("name")
+    elif key == "grep":
+        if "include" in out:
+            out["glob"] = out.pop("include")
+    elif key == "bash":
+        if "workdir" in out:
+            workdir = out.pop("workdir")
+            command = out.get("command", "")
+            if workdir:
+                out["command"] = f"cd {shlex.quote(str(workdir))} && {command}"
+    return out
+
+
+def translate_tool_arguments_json(name: str, raw: str) -> str:
+    """JSON-string variant of translate_tool_arguments for stream buffering."""
+    if not raw or not tool_needs_arg_translation(name):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return raw
+    return json.dumps(translate_tool_arguments(name, parsed))

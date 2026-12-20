@@ -3,7 +3,7 @@
 Regression test for Claude Code CLI errors like:
     Error: No such tool available: grep / glob / todowrite / bash / skill
 
-Root cause: the proxy prepends the genuine 27-tool OpenCode CLI manifest
+Root cause: the proxy sends the genuine 11-tool OpenCode CLI manifest
 (lowercase names: `grep`, `glob`, `todowrite`, ...) to satisfy the ZEN
 free-tier gate. When the upstream model echoes one of those lowercase
 manifest names in a function_call instead of the caller's PascalCase tool

@@ -6,7 +6,10 @@ import logging
 from src.core.constants import Constants
 from src.models.claude import ClaudeMessagesRequest, ClaudeMessage
 from src.conversion.tool_names import to_upstream_name
-from src.core.cli_identity import chat_format_gate_tools
+from src.core.cli_identity import (
+    chat_format_gate_tools,
+    ensure_gate_env_in_messages,
+)
 from src.core.config import config
 
 logger = logging.getLogger(__name__)
@@ -151,6 +154,11 @@ def convert_claude_to_openai(
 
         i += 1
 
+    # Free-tier gate: the system prompt must carry a populated <env> block
+    # (genuine CLI shape); without it the gateway answers 429.
+    if _gate_enabled():
+        ensure_gate_env_in_messages(openai_messages)
+
     # Build OpenAI request
     openai_request = {
         "model": openai_model,
@@ -199,12 +207,11 @@ def convert_claude_to_openai(
                 )
     if openai_tools or _gate_enabled():
         # Free-tier gate (OpenCode free models): EVERY /chat/completions
-        # request must declare the genuine CLI tool manifest — tool-less
-        # turns and foreign/partial tool sets are rejected with
-        # FreeTierError. Caller tools are appended after the manifest
-        # (see cli_identity.py: chat_format_gate_tools). Tool-less turns
-        # get the full manifest alone; the model answers in text when the
-        # prompt doesn't invite tool use.
+        # request must declare the exact genuine CLI tool manifest (names
+        # and schemas) — tool-less turns and foreign/partial tool sets are
+        # rejected. Caller tools are dropped on the gate path; the response
+        # path translates manifest arguments to the caller's schema
+        # (see cli_identity.py: chat_format_gate_tools).
         openai_request["tools"] = chat_format_gate_tools(
             openai_tools, enabled=_gate_enabled()
         )

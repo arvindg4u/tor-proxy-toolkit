@@ -3,7 +3,12 @@ import time
 import uuid
 from fastapi import HTTPException, Request
 from src.core.constants import Constants
-from src.conversion.tool_names import from_upstream_name
+from src.conversion.tool_names import (
+    from_upstream_name,
+    tool_needs_arg_translation,
+    translate_tool_arguments,
+    translate_tool_arguments_json,
+)
 from src.core.stats import request_usage_key, stats
 from src.core.cache_ttl import effective_ttl as _effective_ttl
 from src.core.config import config as _config
@@ -88,17 +93,19 @@ def convert_openai_to_claude_response(
     for tool_call in tool_calls:
         if tool_call.get("type") == Constants.TOOL_FUNCTION:
             function_data = tool_call.get(Constants.TOOL_FUNCTION, {})
+            upstream_name = function_data.get("name", "")
             try:
                 arguments = json.loads(function_data.get("arguments", "{}"))
             except json.JSONDecodeError:
                 arguments = {"raw_arguments": function_data.get("arguments", "")}
+            arguments = translate_tool_arguments(upstream_name, arguments)
 
             content_blocks.append(
                 {
                     "type": Constants.CONTENT_TOOL_USE,
                     "id": tool_call.get("id", f"tool_{uuid.uuid4()}"),
                     # Upstream echoes our alias: restore the Claude-side name.
-                    "name": from_upstream_name(function_data.get("name", "")),
+                    "name": from_upstream_name(upstream_name),
                     "input": arguments,
                 }
             )
@@ -218,6 +225,8 @@ async def convert_openai_streaming_to_claude(
                         current_tool_calls[tc_index] = {
                             "id": None,
                             "name": None,
+                            "upstream_name": None,
+                            "translate": False,
                             "args_buffer": "",
                             "sent_len": 0,
                             "claude_index": None,
@@ -234,6 +243,10 @@ async def convert_openai_streaming_to_claude(
                     function_data = tc_delta.get(Constants.TOOL_FUNCTION) or {}
                     if function_data.get("name"):
                         # Upstream echoes our alias: restore the Claude-side name.
+                        tool_call["upstream_name"] = function_data["name"]
+                        tool_call["translate"] = tool_needs_arg_translation(
+                            function_data["name"]
+                        )
                         tool_call["name"] = from_upstream_name(function_data["name"])
 
                     # Start content block when we have complete initial data
@@ -247,7 +260,7 @@ async def convert_openai_streaming_to_claude(
                         # Flush any arguments that arrived before the block
                         # started, so the backstop accounting stays exact.
                         prefix = tool_call["args_buffer"]
-                        if prefix:
+                        if prefix and not tool_call.get("translate"):
                             yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': claude_index, 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': prefix}}, ensure_ascii=False)}\n\n"
                             tool_call["sent_len"] = len(prefix)
 
@@ -257,7 +270,7 @@ async def convert_openai_streaming_to_claude(
                     if "arguments" in function_data and function_data["arguments"]:
                         fragment = function_data["arguments"]
                         tool_call["args_buffer"] += fragment
-                        if tool_call["started"]:
+                        if tool_call["started"] and not tool_call.get("translate"):
                             yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': tool_call['claude_index'], 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': fragment}}, ensure_ascii=False)}\n\n"
                             tool_call["sent_len"] = len(tool_call["args_buffer"])
 
@@ -297,7 +310,14 @@ async def convert_openai_streaming_to_claude(
     # started (or after the last incremental forward).
     for tool_data in current_tool_calls.values():
         if tool_data.get("started") and tool_data.get("claude_index") is not None:
-            tail = tool_data.get("args_buffer", "")[tool_data.get("sent_len", 0):]
+            if tool_data.get("translate"):
+                raw_args = tool_data.get("args_buffer", "")
+                tail = translate_tool_arguments_json(
+                    tool_data.get("upstream_name") or tool_data.get("name") or "",
+                    raw_args,
+                ) if raw_args else ""
+            else:
+                tail = tool_data.get("args_buffer", "")[tool_data.get("sent_len", 0):]
             if tail:
                 yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': tool_data['claude_index'], 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': tail}}, ensure_ascii=False)}\n\n"
 
@@ -448,6 +468,8 @@ async def convert_openai_streaming_to_claude_with_cancellation(
                         current_tool_calls[tc_index] = {
                             "id": None,
                             "name": None,
+                            "upstream_name": None,
+                            "translate": False,
                             "args_buffer": "",
                             "sent_len": 0,
                             "claude_index": None,
@@ -464,6 +486,10 @@ async def convert_openai_streaming_to_claude_with_cancellation(
                     function_data = tc_delta.get(Constants.TOOL_FUNCTION) or {}
                     if function_data.get("name"):
                         # Upstream echoes our alias: restore the Claude-side name.
+                        tool_call["upstream_name"] = function_data["name"]
+                        tool_call["translate"] = tool_needs_arg_translation(
+                            function_data["name"]
+                        )
                         tool_call["name"] = from_upstream_name(function_data["name"])
 
                     # Start content block when we have complete initial data
@@ -482,7 +508,7 @@ async def convert_openai_streaming_to_claude_with_cancellation(
                         # Flush any arguments that arrived before the block
                         # started, so the backstop accounting stays exact.
                         prefix = tool_call["args_buffer"]
-                        if prefix:
+                        if prefix and not tool_call.get("translate"):
                             yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': claude_index, 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': prefix}}, ensure_ascii=False)}\n\n"
                             tool_call["sent_len"] = len(prefix)
 
@@ -492,7 +518,7 @@ async def convert_openai_streaming_to_claude_with_cancellation(
                     if "arguments" in function_data and function_data["arguments"]:
                         fragment = function_data["arguments"]
                         tool_call["args_buffer"] += fragment
-                        if tool_call["started"]:
+                        if tool_call["started"] and not tool_call.get("translate"):
                             yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': tool_call['claude_index'], 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': fragment}}, ensure_ascii=False)}\n\n"
                             tool_call["sent_len"] = len(tool_call["args_buffer"])
 
@@ -562,7 +588,14 @@ async def convert_openai_streaming_to_claude_with_cancellation(
     # started (or after the last incremental forward).
     for tool_data in current_tool_calls.values():
         if tool_data.get("started") and tool_data.get("claude_index") is not None:
-            tail = tool_data.get("args_buffer", "")[tool_data.get("sent_len", 0):]
+            if tool_data.get("translate"):
+                raw_args = tool_data.get("args_buffer", "")
+                tail = translate_tool_arguments_json(
+                    tool_data.get("upstream_name") or tool_data.get("name") or "",
+                    raw_args,
+                ) if raw_args else ""
+            else:
+                tail = tool_data.get("args_buffer", "")[tool_data.get("sent_len", 0):]
             if tail:
                 yield f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: {json.dumps({'type': Constants.EVENT_CONTENT_BLOCK_DELTA, 'index': tool_data['claude_index'], 'delta': {'type': Constants.DELTA_INPUT_JSON, 'partial_json': tail}}, ensure_ascii=False)}\n\n"
 
