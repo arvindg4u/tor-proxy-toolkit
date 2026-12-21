@@ -6,13 +6,92 @@ from src.core.constants import Constants
 from src.conversion.tool_names import (
     from_upstream_name,
     tool_needs_arg_translation,
-    translate_tool_arguments,
     translate_tool_arguments_json,
+)
+from src.core.tool_bridge import (
+    allowed_name_map,
+    bridge_specs,
+    resolve_tool_call,
+    resolve_tool_call_json,
 )
 from src.core.stats import request_usage_key, stats
 from src.core.cache_ttl import effective_ttl as _effective_ttl
 from src.core.config import config as _config
 from src.models.claude import ClaudeMessagesRequest
+
+
+def _bridge_allowed(original_request):
+    """Alias/name map for decoding bridged client tool calls (or None)."""
+    tools = getattr(original_request, "tools", None)
+    if not tools:
+        return None
+    return allowed_name_map(bridge_specs(tools, fmt="claude"))
+
+
+def _deferred_tool_events(
+    tool_calls, text_block_index, tool_block_counter, allowed
+):
+    """Finalize buffered bash calls once their full arguments are known.
+
+    Bash calls are held back because they may be bridge calls; only the
+    complete argument JSON reveals the real client tool name. Event strings
+    mirror the incremental path so clients see one normal tool_use block.
+    """
+    events = []
+    for tool_data in tool_calls.values():
+        if tool_data.get("started") or not tool_data.get("defer_start"):
+            continue
+        upstream_name = (
+            tool_data.get("upstream_name") or tool_data.get("name") or ""
+        )
+        raw_args = tool_data.get("args_buffer", "")
+        client_name, args_json = resolve_tool_call_json(
+            upstream_name, raw_args, allowed
+        )
+        tool_block_counter += 1
+        claude_index = text_block_index + tool_block_counter
+        tool_data.update(
+            claude_index=claude_index,
+            started=True,
+            name=client_name,
+            sent_len=len(raw_args),
+            translate=False,
+        )
+        tool_id = tool_data.get("id") or f"toolu_{uuid.uuid4().hex[:24]}"
+        events.append(
+            f"event: {Constants.EVENT_CONTENT_BLOCK_START}\ndata: "
+            + json.dumps(
+                {
+                    "type": Constants.EVENT_CONTENT_BLOCK_START,
+                    "index": claude_index,
+                    "content_block": {
+                        "type": Constants.CONTENT_TOOL_USE,
+                        "id": tool_id,
+                        "name": client_name,
+                        "input": {},
+                    },
+                },
+                ensure_ascii=False,
+            )
+            + "\n\n"
+        )
+        if args_json:
+            events.append(
+                f"event: {Constants.EVENT_CONTENT_BLOCK_DELTA}\ndata: "
+                + json.dumps(
+                    {
+                        "type": Constants.EVENT_CONTENT_BLOCK_DELTA,
+                        "index": claude_index,
+                        "delta": {
+                            "type": Constants.DELTA_INPUT_JSON,
+                            "partial_json": args_json,
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            )
+    return events, tool_block_counter
 
 
 def _parse_chat_item(item):
@@ -98,14 +177,17 @@ def convert_openai_to_claude_response(
                 arguments = json.loads(function_data.get("arguments", "{}"))
             except json.JSONDecodeError:
                 arguments = {"raw_arguments": function_data.get("arguments", "")}
-            arguments = translate_tool_arguments(upstream_name, arguments)
+            # Upstream echoes our alias, or a bash bridge call: restore the
+            # caller's real tool name and arguments.
+            client_name, arguments = resolve_tool_call(
+                upstream_name, arguments, _bridge_allowed(original_request)
+            )
 
             content_blocks.append(
                 {
                     "type": Constants.CONTENT_TOOL_USE,
                     "id": tool_call.get("id", f"tool_{uuid.uuid4()}"),
-                    # Upstream echoes our alias: restore the Claude-side name.
-                    "name": from_upstream_name(upstream_name),
+                    "name": client_name,
                     "input": arguments,
                 }
             )
@@ -162,6 +244,7 @@ async def convert_openai_streaming_to_claude(
     message_id = f"msg_{uuid.uuid4().hex[:24]}"
     # Per-conversation usage base: concurrent sessions each keep their own.
     usage_key = request_usage_key(original_request)
+    bridge_allowed = _bridge_allowed(original_request)
 
     # Send initial SSE events
     yield f"event: {Constants.EVENT_MESSAGE_START}\ndata: {json.dumps({'type': Constants.EVENT_MESSAGE_START, 'message': {'id': message_id, 'type': 'message', 'role': Constants.ROLE_ASSISTANT, 'model': original_request.model, 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': stats.last_response_usage(usage_key)}}, ensure_ascii=False)}\n\n"
@@ -230,7 +313,8 @@ async def convert_openai_streaming_to_claude(
                             "args_buffer": "",
                             "sent_len": 0,
                             "claude_index": None,
-                            "started": False
+                            "started": False,
+                            "defer_start": False,
                         }
 
                     tool_call = current_tool_calls[tc_index]
@@ -244,13 +328,23 @@ async def convert_openai_streaming_to_claude(
                     if function_data.get("name"):
                         # Upstream echoes our alias: restore the Claude-side name.
                         tool_call["upstream_name"] = function_data["name"]
+                        # Bash calls are buffered: they may be bridge calls
+                        # whose real tool name is only known after full args.
+                        tool_call["defer_start"] = (
+                            function_data["name"] or ""
+                        ).lower() == "bash"
                         tool_call["translate"] = tool_needs_arg_translation(
                             function_data["name"]
                         )
                         tool_call["name"] = from_upstream_name(function_data["name"])
 
                     # Start content block when we have complete initial data
-                    if (tool_call["id"] and tool_call["name"] and not tool_call["started"]):
+                    if (
+                        tool_call["id"]
+                        and tool_call["name"]
+                        and not tool_call["started"]
+                        and not tool_call.get("defer_start")
+                    ):
                         tool_block_counter += 1
                         claude_index = text_block_index + tool_block_counter
                         tool_call["claude_index"] = claude_index
@@ -306,6 +400,11 @@ async def convert_openai_streaming_to_claude(
         model=original_request.model,
         ttl=_effective_ttl(original_request, getattr(_config, "cache_ttl_default", "5m")),
     )
+    deferred_events, tool_block_counter = _deferred_tool_events(
+        current_tool_calls, text_block_index, tool_block_counter, bridge_allowed
+    )
+    for deferred_event in deferred_events:
+        yield deferred_event
     # Backstop: flush any tool-args tail that arrived before its block
     # started (or after the last incremental forward).
     for tool_data in current_tool_calls.values():
@@ -348,6 +447,7 @@ async def convert_openai_streaming_to_claude_with_cancellation(
     stats.record_stream()
     # Per-conversation usage base: concurrent sessions each keep their own.
     usage_key = request_usage_key(original_request)
+    bridge_allowed = _bridge_allowed(original_request)
 
     # Send initial SSE events
     yield f"event: {Constants.EVENT_MESSAGE_START}\ndata: {json.dumps({'type': Constants.EVENT_MESSAGE_START, 'message': {'id': message_id, 'type': 'message', 'role': Constants.ROLE_ASSISTANT, 'model': original_request.model, 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': stats.last_response_usage(usage_key)}}, ensure_ascii=False)}\n\n"
@@ -473,7 +573,8 @@ async def convert_openai_streaming_to_claude_with_cancellation(
                             "args_buffer": "",
                             "sent_len": 0,
                             "claude_index": None,
-                            "started": False
+                            "started": False,
+                            "defer_start": False,
                         }
 
                     tool_call = current_tool_calls[tc_index]
@@ -487,13 +588,23 @@ async def convert_openai_streaming_to_claude_with_cancellation(
                     if function_data.get("name"):
                         # Upstream echoes our alias: restore the Claude-side name.
                         tool_call["upstream_name"] = function_data["name"]
+                        # Bash calls are buffered: they may be bridge calls
+                        # whose real tool name is only known after full args.
+                        tool_call["defer_start"] = (
+                            function_data["name"] or ""
+                        ).lower() == "bash"
                         tool_call["translate"] = tool_needs_arg_translation(
                             function_data["name"]
                         )
                         tool_call["name"] = from_upstream_name(function_data["name"])
 
                     # Start content block when we have complete initial data
-                    if (tool_call["id"] and tool_call["name"] and not tool_call["started"]):
+                    if (
+                        tool_call["id"]
+                        and tool_call["name"]
+                        and not tool_call["started"]
+                        and not tool_call.get("defer_start")
+                    ):
                         tool_block_counter += 1
                         claude_index = text_block_index + tool_block_counter
                         tool_call["claude_index"] = claude_index
@@ -584,6 +695,11 @@ async def convert_openai_streaming_to_claude_with_cancellation(
         model=original_request.model,
         ttl=_effective_ttl(original_request, getattr(_config, "cache_ttl_default", "5m")),
     )
+    deferred_events, tool_block_counter = _deferred_tool_events(
+        current_tool_calls, text_block_index, tool_block_counter, bridge_allowed
+    )
+    for deferred_event in deferred_events:
+        yield deferred_event
     # Backstop: flush any tool-args tail that arrived before its block
     # started (or after the last incremental forward).
     for tool_data in current_tool_calls.values():

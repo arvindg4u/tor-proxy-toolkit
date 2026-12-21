@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException, Request, Header, Depends
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from datetime import datetime
 import asyncio
+import json
 import os
 import time
 import uuid
@@ -28,6 +29,15 @@ from src.conversion.response_responses import (
     convert_responses_streaming_to_claude_with_cancellation,
 )
 from src.core.model_manager import model_manager
+from src.core.tool_bridge import (
+    allowed_name_map,
+    append_bridge_instructions,
+    bridge_specs,
+    bridge_tool_call_payload,
+    direct_client_tools,
+    rewrite_chat_completion_tool_calls,
+    rewrite_openai_tool_calls_for_gate,
+)
 from src.core.retry import (
     TransientUpstreamError,
     find_sse_error_text,
@@ -699,6 +709,180 @@ async def _retry_wait_pings():
             yield b": ping\n\n"
 
 
+def _render_sse_frame(payload: dict, sep: bytes = b"\n\n") -> bytes:
+    return b"data: " + json.dumps(payload, ensure_ascii=False).encode() + sep
+
+
+def _bridge_pending_frames(
+    pending: dict, choice_index, meta: dict, allowed
+) -> list:
+    """Emit buffered bash calls for one choice (decoded when they bridge)."""
+    frames = []
+    keys = [k for k in list(pending) if k[0] == choice_index]
+    for key in keys:
+        entry = pending.pop(key)
+        _, tc_index = key
+        decoded = bridge_tool_call_payload(
+            entry.get("name", ""), entry.get("args", ""), allowed
+        )
+        logger.info(
+            "chat stream tool bridge: upstream=%s -> client=%s decoded=%s",
+            entry.get("name", ""),
+            decoded[0] if decoded else "?",
+            decoded is not None,
+        )
+        if decoded is not None:
+            name, args_json = decoded
+        else:
+            name = entry.get("name", "bash")
+            args_json = entry.get("args", "") or "{}"
+        frame = {
+            "id": meta.get("id") or "",
+            "object": "chat.completion.chunk",
+            "created": meta.get("created") or 0,
+            "model": meta.get("model") or "",
+            "choices": [
+                {
+                    "index": choice_index,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": tc_index,
+                                "id": entry.get("id")
+                                or f"call_{uuid.uuid4().hex[:12]}",
+                                "type": "function",
+                                "function": {"name": name, "arguments": args_json},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        if meta.get("system_fingerprint") is not None:
+            frame["system_fingerprint"] = meta["system_fingerprint"]
+        frames.append(_render_sse_frame(frame))
+    return frames
+
+
+def _transform_openai_sse_frame(
+    frame: bytes, sep: bytes, pending: dict, allowed, meta: dict
+) -> list:
+    """Rewrite one OpenAI SSE event, buffering bash/bridge tool calls."""
+    if not frame.strip():
+        return [frame + sep]
+    data_lines = [
+        line[5:].strip()
+        for line in frame.splitlines()
+        if line.startswith(b"data:")
+    ]
+    if not data_lines:
+        return [frame + sep]
+    raw = b"\n".join(data_lines)
+    if raw.strip() == b"[DONE]":
+        frames = []
+        for choice_index in sorted({k[0] for k in list(pending)}):
+            frames.extend(
+                _bridge_pending_frames(pending, choice_index, meta, allowed)
+            )
+        frames.append(frame + sep)
+        return frames
+    try:
+        chunk = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return [frame + sep]
+    if not isinstance(chunk, dict):
+        return [frame + sep]
+    for key in ("id", "created", "model", "object", "system_fingerprint"):
+        if chunk.get(key) is not None:
+            meta[key] = chunk[key]
+    changed = False
+    pre_frames = []
+    choices = chunk.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            choice_index = choice.get("index", 0)
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                tcs = delta.get("tool_calls")
+                if isinstance(tcs, list) and tcs:
+                    kept = []
+                    for tc in tcs:
+                        if not isinstance(tc, dict):
+                            kept.append(tc)
+                            continue
+                        fn = tc.get("function") or {}
+                        name = fn.get("name") if isinstance(fn, dict) else None
+                        tc_index = tc.get("index", 0)
+                        key = (choice_index, tc_index)
+                        is_bash = bool(name) and str(name).lower() == "bash"
+                        if is_bash or key in pending:
+                            entry = pending.get(key)
+                            if entry is None:
+                                entry = {
+                                    "id": tc.get("id")
+                                    or f"call_{uuid.uuid4().hex[:12]}",
+                                    "name": "bash",
+                                    "args": "",
+                                }
+                                pending[key] = entry
+                            if tc.get("id"):
+                                entry["id"] = tc["id"]
+                            if name:
+                                entry["name"] = str(name)
+                            if isinstance(fn, dict) and fn.get("arguments"):
+                                entry["args"] += fn["arguments"]
+                            changed = True
+                            continue
+                        kept.append(tc)
+                    if kept:
+                        delta["tool_calls"] = kept
+                    else:
+                        delta.pop("tool_calls", None)
+            if choice.get("finish_reason"):
+                pre_frames.extend(
+                    _bridge_pending_frames(pending, choice_index, meta, allowed)
+                )
+    frames = list(pre_frames)
+    frames.append(_render_sse_frame(chunk, sep) if changed else frame + sep)
+    return frames
+
+
+async def _bridge_transform_sse_stream(stream, allowed):
+    """Decode bridged tool calls in a passthrough OpenAI SSE stream."""
+    pending: dict = {}
+    meta: dict = {}
+    buf = b""
+    async for chunk in stream:
+        if not chunk:
+            continue
+        buf += chunk
+        while True:
+            idx_n = buf.find(b"\n\n")
+            idx_r = buf.find(b"\r\n\r\n")
+            if idx_n == -1 and idx_r == -1:
+                break
+            if idx_r != -1 and (idx_n == -1 or idx_r < idx_n):
+                cut, sep_len = idx_r, 4
+            else:
+                cut, sep_len = idx_n, 2
+            frame = buf[:cut]
+            sep = buf[cut : cut + sep_len]
+            buf = buf[cut + sep_len :]
+            for out in _transform_openai_sse_frame(
+                frame, sep, pending, allowed, meta
+            ):
+                yield out
+    if buf.strip():
+        for out in _transform_openai_sse_frame(buf, b"", pending, allowed, meta):
+            yield out
+    for choice_index in sorted({k[0] for k in list(pending)}):
+        for out in _bridge_pending_frames(pending, choice_index, meta, allowed):
+            yield out
+
+
 async def _passthrough_stream_gen(request, url, body, headers, params):
     """Forward an upstream SSE stream with keepalive + disconnect hygiene.
 
@@ -902,6 +1086,7 @@ async def passthrough_chat_completions(
 
     is_stream = False
     payload: dict = {}
+    bridge_allowed = None
     try:
         import json
         payload = json.loads(body)
@@ -921,8 +1106,31 @@ async def passthrough_chat_completions(
             _gate_enabled,
             ensure_chat_reasoning_replay,
         )
+        caller_tools = payload.get("tools") or []
+        gate_enabled = _gate_enabled()
+        bridge_spec_list = bridge_specs(caller_tools, fmt="openai") if gate_enabled else []
+        direct_tool_list = (
+            direct_client_tools(caller_tools, fmt="openai") if gate_enabled else []
+        )
+        if bridge_spec_list:
+            logger.info(
+                "chat gate: caller_tools=%d bridge=%d direct=%d bridged=%s",
+                len(caller_tools),
+                len(bridge_spec_list),
+                len(direct_tool_list),
+                [s["name"] for s in bridge_spec_list],
+            )
+            bridge_allowed = allowed_name_map(bridge_spec_list)
+            messages = payload.get("messages")
+            if isinstance(messages, list):
+                payload["messages"] = rewrite_openai_tool_calls_for_gate(
+                    messages, bridge_spec_list
+                )
+                append_bridge_instructions(
+                    payload["messages"], bridge_spec_list, direct_tool_list
+                )
         payload["tools"] = chat_format_gate_tools(
-            payload.get("tools") or [], enabled=_gate_enabled()
+            caller_tools, enabled=gate_enabled
         )
         # Standard OpenAI clients drop the non-standard reasoning_content
         # field from prior assistant turns; the thinking-mode upstream then
@@ -947,8 +1155,11 @@ async def passthrough_chat_completions(
             status=200,
             model=payload.get("model") if isinstance(payload, dict) else None,
         )
+        stream_gen = _passthrough_stream_gen(request, url, body, headers, params)
+        if bridge_allowed:
+            stream_gen = _bridge_transform_sse_stream(stream_gen, bridge_allowed)
         return StreamingResponse(
-            _passthrough_stream_gen(request, url, body, headers, params),
+            stream_gen,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -964,6 +1175,8 @@ async def passthrough_chat_completions(
                 data = await _collect_streamed_chat_response(
                     openai_client, payload, str(uuid.uuid4()), request
                 )
+                if bridge_allowed:
+                    data = rewrite_chat_completion_tool_calls(data, bridge_allowed)
                 stats.record(
                     "/v1/chat/completions",
                     status=200,

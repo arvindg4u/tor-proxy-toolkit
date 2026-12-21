@@ -10,6 +10,13 @@ from src.core.cli_identity import (
     chat_format_gate_tools,
     ensure_gate_env_in_messages,
 )
+from src.core.tool_bridge import (
+    append_bridge_instructions,
+    bridge_specs,
+    direct_client_tools,
+    encode_history_tool_call,
+    is_manifest_tool_name,
+)
 from src.core.config import config
 
 logger = logging.getLogger(__name__)
@@ -54,6 +61,7 @@ def convert_claude_to_openai(
 
     # Map model
     openai_model = model_manager.map_claude_model_to_openai(claude_request.model)
+    gate_enabled = _gate_enabled()
     thinking_enabled = bool(
         claude_request.thinking and claude_request.thinking.type == "enabled"
     )
@@ -74,9 +82,7 @@ def convert_claude_to_openai(
     # DeepSeek models think by default, even when the client omits the Claude
     # thinking config. Their validator requires replayed reasoning on assistant
     # turns once tools are present, so cover the gate path too.
-    include_reasoning = (
-        thinking_enabled or history_has_thinking or _gate_enabled()
-    )
+    include_reasoning = thinking_enabled or history_has_thinking or gate_enabled
 
     # Convert messages
     openai_messages = []
@@ -131,7 +137,9 @@ def convert_claude_to_openai(
             openai_messages.append(openai_message)
         elif msg.role == Constants.ROLE_ASSISTANT:
             openai_message = convert_claude_assistant_message(
-                msg, include_reasoning=include_reasoning
+                msg,
+                include_reasoning=include_reasoning,
+                gate_enabled=gate_enabled,
             )
             openai_messages.append(openai_message)
 
@@ -170,8 +178,18 @@ def convert_claude_to_openai(
 
     # Free-tier gate: the system prompt must carry a populated <env> block
     # (genuine CLI shape); without it the gateway answers 429.
-    if _gate_enabled():
+    bridge_spec_list = bridge_specs(claude_request.tools, fmt="claude") if gate_enabled else []
+    direct_tool_list = (
+        direct_client_tools(claude_request.tools, fmt="claude") if gate_enabled else []
+    )
+    if gate_enabled:
         ensure_gate_env_in_messages(openai_messages)
+        # The gateway strips caller tool definitions beyond the manifest, so
+        # advertise them via the bash bridge prompt instead (appended last so
+        # it overrides the injected genuine CLI prompt's tool steering).
+        append_bridge_instructions(
+            openai_messages, bridge_spec_list, direct_tool_list
+        )
 
     # Build OpenAI request
     openai_request = {
@@ -219,15 +237,15 @@ def convert_claude_to_openai(
                         },
                     }
                 )
-    if openai_tools or _gate_enabled():
+    if openai_tools or gate_enabled:
         # Free-tier gate (OpenCode free models): EVERY /chat/completions
         # request must declare the exact genuine CLI tool manifest (names
         # and schemas) — tool-less turns and foreign/partial tool sets are
-        # rejected. Caller tools are dropped on the gate path; the response
-        # path translates manifest arguments to the caller's schema
-        # (see cli_identity.py: chat_format_gate_tools).
+        # rejected. Caller tools are dropped on the gate path (advertised via
+        # the bash bridge prompt above); the response path translates
+        # manifest arguments and decodes bridge calls back to the caller.
         openai_request["tools"] = chat_format_gate_tools(
-            openai_tools, enabled=_gate_enabled()
+            openai_tools, enabled=gate_enabled
         )
 
     # Convert tool choice
@@ -238,12 +256,24 @@ def convert_claude_to_openai(
         elif choice_type == "any":
             openai_request["tool_choice"] = "auto"
         elif choice_type == "tool" and "name" in claude_request.tool_choice:
-            openai_request["tool_choice"] = {
-                "type": Constants.TOOL_FUNCTION,
-                Constants.TOOL_FUNCTION: {
-                    "name": to_upstream_name(claude_request.tool_choice["name"])
-                },
-            }
+            chosen_name = claude_request.tool_choice["name"]
+            if gate_enabled:
+                # Named choices must reference the declared manifest; bridged
+                # caller tools cannot be forced directly, so fall back to auto.
+                if is_manifest_tool_name(chosen_name):
+                    openai_request["tool_choice"] = {
+                        "type": Constants.TOOL_FUNCTION,
+                        Constants.TOOL_FUNCTION: {"name": chosen_name.lower()},
+                    }
+                else:
+                    openai_request["tool_choice"] = "auto"
+            else:
+                openai_request["tool_choice"] = {
+                    "type": Constants.TOOL_FUNCTION,
+                    Constants.TOOL_FUNCTION: {
+                        "name": to_upstream_name(chosen_name)
+                    },
+                }
         else:
             openai_request["tool_choice"] = "auto"
 
@@ -299,7 +329,9 @@ def convert_claude_user_message(msg: ClaudeMessage) -> Dict[str, Any]:
 
 
 def convert_claude_assistant_message(
-    msg: ClaudeMessage, include_reasoning: bool = False
+    msg: ClaudeMessage,
+    include_reasoning: bool = False,
+    gate_enabled: bool = False,
 ) -> Dict[str, Any]:
     """Convert Claude assistant message to OpenAI format.
 
@@ -330,15 +362,18 @@ def convert_claude_assistant_message(
         if block_type == Constants.CONTENT_TEXT:
             text_parts.append(block.text)
         elif block_type == Constants.CONTENT_TOOL_USE:
+            # History replay: prior client-hard tool calls must be replayed
+            # through the bridge so the upstream sees only manifest tools.
+            upstream_name, arguments_json = encode_history_tool_call(
+                block.name, block.input, gate_enabled
+            )
             tool_calls.append(
                 {
                     "id": block.id,
                     "type": Constants.TOOL_FUNCTION,
                     Constants.TOOL_FUNCTION: {
-                        # History replay: prior tool_use names must use the
-                        # same upstream alias as the declared tools.
-                        "name": to_upstream_name(block.name),
-                        "arguments": json.dumps(block.input, ensure_ascii=False),
+                        "name": upstream_name,
+                        "arguments": arguments_json,
                     },
                 }
             )
