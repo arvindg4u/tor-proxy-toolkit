@@ -151,6 +151,20 @@ def convert_claude_to_openai(
                     i += 1  # Skip to tool result message
                     tool_results = convert_claude_tool_results(next_msg)
                     openai_messages.extend(tool_results)
+                    # Mid-turn steer: a tool_result turn can also carry text
+                    # blocks (the CLI sends "[Request interrupted by user]"
+                    # plus the new instruction typed while tools ran). Emit
+                    # them as a user turn AFTER the tool messages so every
+                    # assistant tool_call stays paired with its result, but
+                    # the steer instruction still reaches the model.
+                    steer = convert_claude_user_message(next_msg)
+                    steer_content = steer.get("content")
+                    if isinstance(steer_content, str):
+                        has_steer = bool(steer_content.strip())
+                    else:
+                        has_steer = bool(steer_content)
+                    if has_steer:
+                        openai_messages.append(steer)
 
         i += 1
 
@@ -266,8 +280,15 @@ def convert_claude_user_message(msg: ClaudeMessage) -> Dict[str, Any]:
                     }
                 )
 
-    if len(openai_content) == 1 and openai_content[0]["type"] == "text":
-        return {"role": Constants.ROLE_USER, "content": openai_content[0]["text"]}
+    # tool_result blocks are ignored here: they are emitted as role=tool
+    # messages by convert_claude_tool_results, and callers that pass a
+    # mixed tool_result+text turn (mid-turn steer) get only the remaining
+    # user content back.
+    if openai_content and all(part["type"] == "text" for part in openai_content):
+        return {
+            "role": Constants.ROLE_USER,
+            "content": "\n".join(part["text"] for part in openai_content),
+        }
     elif not openai_content:
         # Nothing convertible (e.g. a message carrying only deferred-tool
         # tool_reference/tool_addition blocks). Emit an empty user turn
